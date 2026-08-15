@@ -1,0 +1,18 @@
+# DeepSeek Harness Web GUI 守护单元（模板，install.sh 会替换占位符后写入 /etc/systemd/system/）
+[Unit]
+Description=DeepSeek Harness Web GUI (dsh web)
+Documentation=https://github.com/deepseek-ai/deepseek-harness
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+Environment=HOME=__HOME__
+ExecStart=__DSH__ --profile web
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+[Unit]
+Description=DeepSeek Harness watchdog (health check + auto restart)
+
+[Service]
+Type=oneshot
+ExecStart=__INSTALL_DIR__/watchdog.sh

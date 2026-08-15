@@ -1,0 +1,510 @@
+#!/usr/bin/env bash
+# dsh-remote — DeepSeek Harness 远程访问运维命令（Paseo ops 风格）
+set -u
+PORT=3080
+GW_PORT=8080
+INSTALL_DIR="${DSH_REMOTE_DIR:-/opt/dsh-remote}"
+DSH_HOME_DIR="${INSTALL_DIR}/dsh-home"
+URL_FILE="${INSTALL_DIR}/url.txt"
+CODES_DIR="${INSTALL_DIR}/codes"
+EPOCH_FILE="${INSTALL_DIR}/session-epoch"
+CF_LOG="${INSTALL_DIR}/cloudflared.log"
+DEVICES_FILE="${INSTALL_DIR}/devices.json"
+AUDIT_FILE="${INSTALL_DIR}/audit.log"
+NOTIFY_FILE="${INSTALL_DIR}/notify.json"
+PREV_VER="${INSTALL_DIR}/prev-version"
+PACKAGE="@deepseek-ai/dsh"
+
+usage() {
+  cat <<EOF
+用法: dsh-remote <命令> [参数]
+
+  连接与配对:
+    pair [--label 名称] [--qr]    生成配对码（--label 给设备起名；默认打印二维码）
+    devices                      列出已配对设备
+    devices revoke <id|名称|all> 吊销单台 / 全部设备
+    revoke                       吊销所有设备会话（同 devices revoke all）
+    url [--qr]                   显示访问网址（自动刷新最新值）
+
+  状态与诊断:
+    status                       整体状态（systemd + 隧道 + 健康检查）
+    health                       健康检查（DSH+网关+网址+配对链路）
+    doctor                       一键体检（版本/服务/端口/隧道/磁盘/日志）
+    logs [-n 行数]               查看 DSH 服务日志
+    logs-tunnel                  查看隧道(cloudflared)日志
+
+  通知（任务完成/阻塞时推送到手机）:
+    notify-config set --bark <URL> [--serverchan <KEY>] [--telegram-bot <TOKEN> --telegram-chat <ID>] [--webhook <URL>]
+    notify-config show           查看当前通知配置（密钥脱敏）
+    notify test [通道]           发送测试通知（通道: bark|serverchan|telegram|webhook，缺省全部）
+
+  更新与备份:
+    update [--check]             升级 DSH（升级前自动备份；--check 只看版本差）
+    update --version <v>         升级到指定版本
+    rollback                     回滚到上次升级前的版本
+    update-cloudflared           升级 cloudflared 并重启隧道
+    self-update <文件|URL>       升级本套件（传入新的 install.sh）
+    backup [--restore <文件>]    备份/恢复会话与配置
+    kit-version                  查看套件/DSH/Node/cloudflared/网关版本
+
+  服务控制:
+    dsh-reload                   仅重启 DSH 本体并体检（安装新插件后用它生效，不动网关/隧道）
+    restart | start | stop       重启 / 启动 / 停止整套服务
+    uninstall                    卸载本套件
+EOF
+}
+need_root() { [ "$(id -u)" -eq 0 ]; }
+service_user() { systemctl show -p User --value dsh-web.service 2>/dev/null || echo root; }
+
+ALL_UNITS="dsh-web.service dsh-gateway.service dsh-tunnel.service"
+
+current_url() {
+  if [ -f "$CF_LOG" ]; then
+    fresh=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$CF_LOG" 2>/dev/null | tail -n1)
+    if [ -n "$fresh" ]; then
+      echo "$fresh" > "$URL_FILE"
+    fi
+  fi
+  if [ -f "$URL_FILE" ]; then
+    cat "$URL_FILE"
+    return 0
+  fi
+  return 1
+}
+
+gen_code() {
+  tr -dc 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789' < /dev/urandom | head -c 8
+}
+
+cmd_pair() {
+  need_root || { echo "请用 sudo 运行：sudo dsh-remote pair"; exit 1; }
+  label="新设备"
+  qr=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --label) label="${2:-新设备}"; shift 2 ;;
+      --qr) qr=1; shift ;;
+      *) shift ;;
+    esac
+  done
+  url=$(current_url) || { echo "暂无网址，请先运行 install.sh 或检查隧道：dsh-remote logs-tunnel"; return 1; }
+  mkdir -p "$CODES_DIR"
+  chmod 700 "$CODES_DIR"
+  chown "$(service_user)" "$CODES_DIR" 2>/dev/null || true
+  code=$(gen_code)
+  exp=$(( $(date +%s%3N) + 600000 ))
+  h=$(printf '%s' "$code" | sha256sum | awk '{print $1}')
+  printf '%s' "$exp" > "${CODES_DIR}/${h}.code"
+  grouped=$(printf '%s' "$code" | sed 's/\(....\)/\1-/')
+  full="${url}?code=${code}&label=${label}"
+  echo "配对码:   ${grouped}   （设备名: ${label}，10 分钟内有效，一次性）"
+  echo "网址:     ${url}"
+  echo
+  if [ "$qr" -eq 1 ] && command -v qrencode >/dev/null 2>&1; then
+    qrencode -t UTF8 -m 1 "$full"
+  else
+    echo "扫码直达: ${full}"
+  fi
+  echo
+  echo "手机扫码后自动配对并进入 DSH；电脑可打开网址手动输入配对码。"
+}
+
+cmd_devices() {
+  need_root || { echo "请用 sudo 运行：sudo dsh-remote devices"; exit 1; }
+  if [ "${1:-}" = "revoke" ]; then
+    target="${2:-}"
+    [ -n "$target" ] || { echo "用法: sudo dsh-remote devices revoke <id|名称|all>"; exit 1; }
+    if [ ! -f "$DEVICES_FILE" ]; then echo "暂无设备记录"; exit 1; fi
+    node -e '
+      const fs = require("fs");
+      const [file, target] = process.argv.slice(1);
+      const list = JSON.parse(fs.readFileSync(file, "utf8"));
+      let hit = 0;
+      for (const d of list) {
+        if (target === "all" || d.id === target || d.label === target) { d.active = false; hit++; }
+      }
+      fs.writeFileSync(file, JSON.stringify(list, null, 2));
+      console.log(`已吊销 ${hit} 台设备${hit === 0 ? "（未匹配到目标，先 dsh-remote devices 查看）" : ""}`);
+    ' "$DEVICES_FILE" "$target"
+    return
+  fi
+  if [ ! -f "$DEVICES_FILE" ]; then echo "暂无已配对设备。"; return; fi
+  node -e '
+    const fs = require("fs");
+    const list = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    if (list.length === 0) { console.log("暂无已配对设备。"); process.exit(0); }
+    for (const d of list) {
+      console.log(`  ${d.active ? "在用" : "已吊销"}  ${d.label}  (id=${d.id}, 最近活跃 ${new Date(d.lastSeen).toLocaleString()})`);
+    }
+  ' "$DEVICES_FILE"
+}
+
+cmd_revoke() {
+  need_root || { echo "请用 sudo 运行：sudo dsh-remote revoke"; exit 1; }
+  date +%s > "$EPOCH_FILE"
+  if [ -f "$DEVICES_FILE" ]; then
+    node -e 'const fs=require("fs");const f=process.argv[1];const l=JSON.parse(fs.readFileSync(f,"utf8"));for(const d of l)d.active=false;fs.writeFileSync(f,JSON.stringify(l,null,2));' "$DEVICES_FILE" || true
+  fi
+  echo "已吊销所有设备的会话。下次访问会回到配对页，重新 dsh-remote pair 即可。"
+}
+
+cmd_status() {
+  echo "== systemd =="
+  for u in $ALL_UNITS; do
+    if systemctl cat "$u" >/dev/null 2>&1; then
+      state=$(systemctl is-active "$u" 2>/dev/null || echo unknown)
+      enabled=$(systemctl is-enabled "$u" 2>/dev/null || echo unknown)
+      echo "  ${u}: ${state} (开机自启: ${enabled})"
+    fi
+  done
+  echo
+  echo "== 看门狗定时器 =="
+  systemctl --no-pager list-timers dsh-watch.timer --all 2>/dev/null | head -n 3 || echo "dsh-watch.timer 不存在"
+  echo
+  cmd_health
+}
+
+cmd_logs() {
+  n=200
+  [ "${2:-}" = "-n" ] && n="${3:-200}"
+  journalctl -u dsh-web.service -n "$n" --no-pager
+}
+
+cmd_logs_tunnel() {
+  if [ -f "$CF_LOG" ]; then
+    tail -n 100 "$CF_LOG"
+  else
+    journalctl -u dsh-tunnel.service -n 100 --no-pager 2>/dev/null || echo "无隧道日志"
+  fi
+}
+
+cmd_health() {
+  rc=0
+  if curl -fsS --max-time 10 "http://127.0.0.1:${PORT}/" >/dev/null 2>&1; then
+    echo "DSH 服务:   正常 (127.0.0.1:${PORT})"
+  else
+    echo "DSH 服务:   异常（试试 dsh-remote logs）"
+    rc=1
+  fi
+  if curl -fsS --max-time 10 "http://127.0.0.1:${GW_PORT}/__health" >/dev/null 2>&1; then
+    echo "安全网关:   正常 (127.0.0.1:${GW_PORT})"
+  else
+    echo "安全网关:   异常（试试 sudo dsh-remote restart）"
+    rc=1
+  fi
+  url=$(current_url 2>/dev/null || true)
+  if [ -n "$url" ]; then
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$url" 2>/dev/null || true)
+    case "$code" in 200|302|303|301) echo "远程网址:   正常 (${url})" ;; *) echo "远程网址:   异常（HTTP ${code:-超时}，检查隧道）" ; rc=1 ;; esac
+  fi
+  if need_root && [ -n "${url:-}" ]; then
+    mkdir -p "$CODES_DIR"; chmod 700 "$CODES_DIR"; chown "$(service_user)" "$CODES_DIR" 2>/dev/null || true
+    tmpcode=$(gen_code)
+    exp=$(( $(date +%s%3N) + 60000 ))
+    h=$(printf '%s' "$tmpcode" | sha256sum | awk '{print $1}')
+    printf '%s' "$exp" > "${CODES_DIR}/${h}.code"
+    chain=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -L "http://127.0.0.1:${GW_PORT}/?code=${tmpcode}")
+    if [ "$chain" = "200" ]; then
+      echo "配对链路:   正常（扫码配对 → 网关 → DSH 全通）"
+    else
+      echo "配对链路:   异常（HTTP ${chain}）"
+      rc=1
+    fi
+  fi
+  return $rc
+}
+
+cmd_doctor() {
+  need_root || { echo "请用 sudo 运行：sudo dsh-remote doctor"; exit 1; }
+  pass=0; fail=0
+  check() {
+    if eval "$2" >/dev/null 2>&1; then echo "  [✓] $1"; pass=$((pass+1)); else echo "  [✗] $1"; fail=$((fail+1)); fi
+  }
+  echo "== 版本 =="
+  echo "  套件: $(cat "${INSTALL_DIR}/kit-version" 2>/dev/null || echo 未知)  DSH: $(dsh --version 2>/dev/null || echo 未安装)  Node: $(node -v 2>/dev/null || echo 未安装)"
+  echo "== 服务 =="
+  check "dsh-web 在运行" "systemctl is-active -q dsh-web.service"
+  check "dsh-gateway 在运行" "systemctl is-active -q dsh-gateway.service"
+  check "dsh-tunnel 在运行" "systemctl is-active -q dsh-tunnel.service"
+  check "看门狗定时器启用" "systemctl is-active -q dsh-watch.timer"
+  echo "== 端口与链路 =="
+  check "DSH 3080 可达" "curl -fsS --max-time 5 http://127.0.0.1:${PORT}/"
+  check "网关 8080 健康" "curl -fsS --max-time 5 http://127.0.0.1:${GW_PORT}/__health"
+  url=$(current_url 2>/dev/null || true)
+  if [ -n "$url" ]; then
+    check "远程网址可达 (${url})" "curl -s -o /dev/null --max-time 15 '${url}'"
+  else
+    echo "  [✗] 远程网址未知（查看 dsh-remote logs-tunnel）"; fail=$((fail+1))
+  fi
+  echo "== 数据与安全 =="
+  check "会话数据目录存在 (${DSH_HOME_DIR})" "test -d '${DSH_HOME_DIR}'"
+  check "设备记录存在" "test -f '${DEVICES_FILE}'"
+  dev_count=$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).filter(d=>d.active).length)}catch(e){console.log(0)}' "$DEVICES_FILE" 2>/dev/null || echo 0)
+  echo "  在用设备数: ${dev_count}"
+  check "审计日志存在" "test -f '${AUDIT_FILE}'"
+  check "日志轮转已配置" "test -f /etc/logrotate.d/dsh-remote"
+  check "备份目录存在" "test -d '${INSTALL_DIR}/backups'"
+  echo "== 磁盘 =="
+  df -h "$INSTALL_DIR" 2>/dev/null | tail -n1 | awk '{print "  用量: "$5" 已用 "$3" / "$2}'
+  echo
+  echo "结果: ${pass} 项通过, ${fail} 项失败"
+  [ "$fail" -eq 0 ]
+}
+
+cmd_url() {
+  url=$(current_url) || { echo "暂无网址记录，请重新运行 install.sh"; return 1; }
+  echo "$url"
+  if [ "${1:-}" = "--qr" ] && command -v qrencode >/dev/null 2>&1; then
+    qrencode -t UTF8 -m 1 "$url"
+  fi
+}
+
+# ------------------------------------------------------------- 通知体系 ------
+notify_send() {
+  channel="$1"; title="$2"; body="$3"
+  cfg=$(cat "$NOTIFY_FILE" 2>/dev/null || echo '{}')
+  case "$channel" in
+    bark)
+      bark=$(printf '%s' "$cfg" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).bark||"")}catch{console.log("")}})')
+      [ -n "$bark" ] || return 1
+      case "$bark" in
+        http*) curl -fsS --max-time 10 -X POST "${bark%/}/${title}/${body}" >/dev/null ;;
+        *) curl -fsS --max-time 10 -X POST "https://api.day.app/${bark}/${title}/${body}" >/dev/null ;;
+      esac ;;
+    serverchan)
+      key=$(printf '%s' "$cfg" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).serverchan||"")}catch{console.log("")}})')
+      [ -n "$key" ] || return 1
+      curl -fsS --max-time 10 -X POST "https://sctapi.ftqq.com/${key}.send" --data-urlencode "title=${title}" --data-urlencode "desp=${body}" >/dev/null ;;
+    telegram)
+      bot=$(printf '%s' "$cfg" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).telegram?.botToken||"")}catch{console.log("")}})')
+      chat=$(printf '%s' "$cfg" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).telegram?.chatId||"")}catch{console.log("")}})')
+      [ -n "$bot" ] && [ -n "$chat" ] || return 1
+      curl -fsS --max-time 10 -X POST "https://api.telegram.org/bot${bot}/sendMessage" --data-urlencode "chat_id=${chat}" --data-urlencode "text=${title}%0A${body}" >/dev/null ;;
+    webhook)
+      hook=$(printf '%s' "$cfg" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).webhook||"")}catch{console.log("")}})')
+      [ -n "$hook" ] || return 1
+      curl -fsS --max-time 10 -X POST "$hook" -H 'content-type: application/json' -d "{\"title\":\"${title}\",\"body\":\"${body}\"}" >/dev/null ;;
+    *) return 1 ;;
+  esac
+}
+
+cmd_notify_config() {
+  need_root || { echo "请用 sudo 运行"; exit 1; }
+  if [ "${1:-}" = "show" ]; then
+    if [ -f "$NOTIFY_FILE" ]; then
+      node -e '
+        const fs=require("fs");const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+        const mask=s=>s?s.slice(0,4)+"…"+s.slice(-4):"(未配置)";
+        console.log("Bark:       "+mask(c.bark));
+        console.log("Server酱:   "+mask(c.serverchan));
+        console.log("Telegram:   "+mask(c.telegram?.botToken)+"  chat="+(c.telegram?.chatId||"(未配置)"));
+        console.log("Webhook:    "+mask(c.webhook));
+      ' "$NOTIFY_FILE"
+    else
+      echo "尚未配置通知。用法: sudo dsh-remote notify-config set --bark <URL> [--serverchan <KEY>] [--telegram-bot <T> --telegram-chat <ID>] [--webhook <URL>]"
+    fi
+    return
+  fi
+  if [ "${1:-}" != "set" ]; then
+    echo "用法: sudo dsh-remote notify-config set --bark <URL> [--serverchan <KEY>] [--telegram-bot <TOKEN> --telegram-chat <ID>] [--webhook <URL>]"
+    exit 1
+  fi
+  shift
+  cfg="{}"
+  [ -f "$NOTIFY_FILE" ] && cfg=$(cat "$NOTIFY_FILE")
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --bark) cfg=$(printf '%s' "$cfg" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);c.bark=process.argv[1];console.log(JSON.stringify(c,null,2))})' "$2"); shift 2 ;;
+      --serverchan) cfg=$(printf '%s' "$cfg" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);c.serverchan=process.argv[1];console.log(JSON.stringify(c,null,2))})' "$2"); shift 2 ;;
+      --telegram-bot) BOT="$2"; shift 2 ;;
+      --telegram-chat) CHAT="$2"; shift 2 ;;
+      --webhook) cfg=$(printf '%s' "$cfg" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);c.webhook=process.argv[1];console.log(JSON.stringify(c,null,2))})' "$2"); shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  if [ -n "${BOT:-}" ] || [ -n "${CHAT:-}" ]; then
+    cfg=$(printf '%s' "$cfg" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);c.telegram={...(c.telegram||{})};if(process.argv[1])c.telegram.botToken=process.argv[1];if(process.argv[2])c.telegram.chatId=process.argv[2];console.log(JSON.stringify(c,null,2))})' "${BOT:-}" "${CHAT:-}")
+  fi
+  printf '%s\n' "$cfg" > "$NOTIFY_FILE"
+  chmod 600 "$NOTIFY_FILE"
+  chown "$(service_user)" "$NOTIFY_FILE" 2>/dev/null || true
+  echo "通知配置已保存（脱敏查看: sudo dsh-remote notify-config show）"
+}
+
+cmd_notify_test() {
+  need_root || { echo "请用 sudo 运行"; exit 1; }
+  channel="${1:-all}"
+  for ch in bark serverchan telegram webhook; do
+    if [ "$channel" = "all" ] || [ "$channel" = "$ch" ]; then
+      if notify_send "$ch" "DSH 通知测试" "如果你收到这条消息，说明 ${ch} 通道配置成功。"; then
+        echo "  [✓] ${ch} 发送成功"
+      else
+        echo "  [✗] ${ch} 未配置或发送失败"
+      fi
+    fi
+  done
+}
+
+# ------------------------------------------------------------- 更新体系 ------
+cmd_backup() {
+  need_root || { echo "请用 sudo 运行"; exit 1; }
+  d="${INSTALL_DIR}/backups"
+  mkdir -p "$d"
+  chmod 700 "$d"
+  if [ "${1:-}" = "--restore" ]; then
+    src="${2:-}"
+    [ -n "$src" ] && [ -f "$src" ] || { echo "用法: sudo dsh-remote backup --restore <备份文件>"; exit 1; }
+    tar xzf "$src" -C "$INSTALL_DIR"
+    systemctl restart dsh-web.service dsh-gateway.service 2>/dev/null || true
+    echo "已从 $src 恢复并重启服务。"
+    return 0
+  fi
+  f="$d/dsh-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+  tar czf "$f" -C "$INSTALL_DIR" dsh-home url.txt session-epoch gateway-key devices.json notify.json 2>/dev/null || true
+  ls -1t "$d"/dsh-backup-*.tar.gz 2>/dev/null | tail -n +6 | xargs -r rm -f
+  echo "备份完成: $f"
+}
+
+cmd_update() {
+  need_root || { echo "请用 sudo 运行：sudo dsh-remote update"; exit 1; }
+  if [ "${1:-}" = "--check" ]; then
+    cur=$(dsh --version 2>/dev/null || echo 未知)
+    latest=$(npm view "$PACKAGE" version 2>/dev/null || echo 查询失败)
+    echo "DSH 当前版本: $cur"
+    echo "最新可用版本: $latest"
+    [ "$cur" = "$latest" ] && echo "已是最新。" || echo "可运行: sudo dsh-remote update"
+    return 0
+  fi
+  ver="latest"
+  if [ "${1:-}" = "--version" ]; then ver="${2:-latest}"; fi
+  cur=$(dsh --version 2>/dev/null || echo 未知)
+  echo "当前版本: $cur → 目标版本: $ver"
+  echo "升级前自动备份 ..."
+  cmd_backup
+  npm install -g --no-fund --no-audit "${PACKAGE}@${ver}" || { echo "升级失败（备份已保留，可 dsh-remote rollback）"; exit 1; }
+  new=$(dsh --version 2>/dev/null || echo 未知)
+  [ "$cur" != "$new" ] && echo "$cur" > "$PREV_VER"
+  systemctl restart dsh-web.service
+  echo "升级完成: $new"
+  echo "回滚命令: sudo dsh-remote rollback（回到 $cur）"
+}
+
+cmd_rollback() {
+  need_root || { echo "请用 sudo 运行：sudo dsh-remote rollback"; exit 1; }
+  [ -f "$PREV_VER" ] || { echo "没有可回滚的旧版本记录"; exit 1; }
+  prev=$(cat "$PREV_VER")
+  echo "回滚到: $prev"
+  cmd_backup
+  npm install -g --no-fund --no-audit "${PACKAGE}@${prev}" || { echo "回滚失败"; exit 1; }
+  systemctl restart dsh-web.service
+  echo "已回滚到: $(dsh --version 2>/dev/null || echo 未知)"
+}
+
+cmd_update_cloudflared() {
+  need_root || { echo "请用 sudo 运行：sudo dsh-remote update-cloudflared"; exit 1; }
+  ARCH=$(dpkg --print-architecture 2>/dev/null || uname -m)
+  curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${ARCH}.deb" -o /tmp/cloudflared.deb \
+    || { echo "下载失败（架构: $ARCH）"; exit 1; }
+  apt-get install -y /tmp/cloudflared.deb >/dev/null
+  systemctl restart dsh-tunnel.service
+  echo "cloudflared 已升级: $(cloudflared --version 2>/dev/null)"
+}
+
+cmd_self_update() {
+  need_root || { echo "请用 sudo 运行：sudo dsh-remote self-update <install.sh 路径或 URL>"; exit 1; }
+  src="${1:-}"
+  [ -n "$src" ] || { echo "用法: sudo dsh-remote self-update <install.sh 路径或 URL>"; exit 1; }
+  new="${INSTALL_DIR}/install.sh.new"
+  case "$src" in
+    http://*|https://*) curl -fsSL "$src" -o "$new" || { echo "下载失败"; exit 1; } ;;
+    *) cp "$src" "$new" || { echo "读取失败"; exit 1; } ;;
+  esac
+  head -n1 "$new" | grep -q 'bash' && grep -q 'dsh-web.service' "$new" || { echo "文件不像有效的 install.sh，已拒绝执行"; exit 1; }
+  cmd_backup
+  bash "$new"
+  [ -f "$new" ] && cp "$new" "${INSTALL_DIR}/install.sh"
+  echo "套件升级完成。"
+}
+
+cmd_kit_version() {
+  echo "dsh-remote 套件: $(cat "${INSTALL_DIR}/kit-version" 2>/dev/null || echo 未知)"
+  echo "DeepSeek Harness: $(dsh --version 2>/dev/null || echo 未安装)"
+  echo "Node.js:          $(node -v 2>/dev/null || echo 未安装)"
+  echo "cloudflared:      $(cloudflared --version 2>/dev/null || echo 未安装)"
+  gw=$(curl -s --max-time 5 "http://127.0.0.1:${GW_PORT}/__health" 2>/dev/null || echo '{"error":"网关未运行"}')
+  echo "安全网关:         $gw"
+}
+
+cmd_restart() {
+  for u in $ALL_UNITS; do
+    systemctl cat "$u" >/dev/null 2>&1 && systemctl restart "$u"
+  done
+  echo "已重启。稍候可运行 dsh-remote health 确认。"
+}
+cmd_dsh_reload() {
+  systemctl cat dsh-web.service >/dev/null 2>&1 || { echo "dsh-web.service 不存在，请先运行 install.sh"; exit 1; }
+  echo "仅重启 dsh-web.service（DSH 本体；网关与隧道不动，配对会话与网址不受影响）..."
+  systemctl restart dsh-web.service
+  up=0
+  for i in 1 2 3 4 5 6; do
+    if curl -fsS --max-time 5 "http://127.0.0.1:${PORT}/" >/dev/null 2>&1; then
+      echo "DSH 已恢复响应。"
+      up=1
+      break
+    fi
+    sleep 5
+  done
+  [ "$up" -eq 1 ] || echo "DSH 尚未恢复响应，稍后请运行 dsh-remote health 复查。"
+  cmd_health
+}
+cmd_start() {
+  for u in $ALL_UNITS; do
+    systemctl cat "$u" >/dev/null 2>&1 && systemctl start "$u"
+  done
+  echo "已启动。"
+}
+cmd_stop() {
+  for u in $ALL_UNITS; do
+    systemctl cat "$u" >/dev/null 2>&1 && systemctl stop "$u"
+  done
+  echo "已停止。"
+}
+
+cmd_uninstall() {
+  need_root || { echo "请用 sudo 运行：sudo dsh-remote uninstall"; exit 1; }
+  systemctl disable --now dsh-watch.timer dsh-tunnel.service dsh-gateway.service dsh-web.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/dsh-web.service /etc/systemd/system/dsh-watch.service /etc/systemd/system/dsh-watch.timer \
+        /etc/systemd/system/dsh-gateway.service /etc/systemd/system/dsh-tunnel.service \
+        /etc/logrotate.d/dsh-remote
+  systemctl daemon-reload
+  rm -rf "$INSTALL_DIR"
+  rm -f /usr/local/bin/dsh-remote
+  echo "已卸载守护、网关与隧道（保留 cloudflared 与 npm 上的 dsh 本体）"
+}
+
+case "${1:-}" in
+  status)       cmd_status ;;
+  pair)         cmd_pair "${@:2}" ;;
+  devices)      cmd_devices "${2:-}" "${3:-}" ;;
+  revoke)       cmd_revoke ;;
+  logs)         cmd_logs "$@" ;;
+  logs-tunnel)  cmd_logs_tunnel ;;
+  health)       cmd_health ;;
+  doctor)       cmd_doctor ;;
+  url)          cmd_url "${2:-}" ;;
+  notify-config) cmd_notify_config "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" ;;
+  notify)       cmd_notify_test "${2:-}" ;;
+  update)       cmd_update "${2:-}" "${3:-}" ;;
+  rollback)     cmd_rollback ;;
+  update-cloudflared) cmd_update_cloudflared ;;
+  self-update)  cmd_self_update "${2:-}" ;;
+  backup)       cmd_backup "${2:-}" "${3:-}" ;;
+  kit-version)  cmd_kit_version ;;
+  dsh-reload)   need_root || { echo "请用 sudo 运行"; exit 1; }; cmd_dsh_reload ;;
+  restart)      need_root || { echo "请用 sudo 运行"; exit 1; }; cmd_restart ;;
+  start)        need_root || { echo "请用 sudo 运行"; exit 1; }; cmd_start ;;
+  stop)         need_root || { echo "请用 sudo 运行"; exit 1; }; cmd_stop ;;
+  uninstall)    cmd_uninstall ;;
+  -h|--help|"") usage ;;
+  *)            echo "未知命令：$1"; usage; exit 1 ;;
+esac

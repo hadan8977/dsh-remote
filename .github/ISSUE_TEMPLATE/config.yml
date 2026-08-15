@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability (private)
+    url: https://github.com/hadan8977/dsh-remote/security/advisories/new
+    about: Security issues go through private security advisories, never public issues. See SECURITY.md
+  - name: Usage questions / community
+    url: https://github.com/hadan8977/dsh-remote/discussions
+    about: Usage questions and deployment chat belong in Discussions

@@ -1,0 +1,23 @@
+{
+  "name": "dsh-remote-plugin",
+  "version": "1.0.0",
+  "description": "dsh-remote companion for DeepSeek Harness: sends task notifications (goal completed / blocked) to your phone via Bark, ServerChan, Telegram or a custom webhook.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js"
+  },
+  "files": [
+    "lib"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "remote",
+    "notify",
+    "bark",
+    "serverchan"
+  ],
+  "license": "MIT"
+}

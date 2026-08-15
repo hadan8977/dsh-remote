@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  syntax-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Node syntax check
+        run: |
+          node --check server/gateway.js
+          node --check plugin/lib/index.js
+
+      - name: Bash syntax check
+        run: |
+          bash -n server/install.sh
+          bash -n server/watchdog.sh
+          bash -n server/dsh-remote
+          bash -n host/macos/install-macos.sh
+          bash -n host/macos/dsh-remote.sh
+          bash -n host/macos/dsh-watch.sh
+
+      - name: PowerShell syntax check
+        shell: pwsh
+        run: |
+          $files = 'host/windows/install-windows.ps1','host/windows/dsh-remote.ps1','host/windows/dsh-watch.ps1','tools/inject.ps1'
+          foreach ($f in $files) {
+            [void][scriptblock]::Create((Get-Content -Raw -Encoding UTF8 $f))
+            Write-Host "syntax ok: $f"
+          }
+
+      - name: Verify embedded copies match authoritative sources
+        shell: pwsh
+        run: |
+          ./tools/inject.ps1
+          git diff --exit-code -- server/install.sh
